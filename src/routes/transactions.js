@@ -66,6 +66,9 @@ router.get("/purchases/:id", requireFeature("purchases"), (req, res) => {
   doc.lines = db.prepare(
     `SELECT l.*, i.name AS item_name, i.sku, i.hsn FROM purchase_lines l JOIN items i ON i.id=l.item_id WHERE l.purchase_id=?`
   ).all(doc.id);
+  doc.party = db.prepare(
+    "SELECT name, email, phone, tax_no, address, city, state, pincode FROM vendors WHERE id=? AND tenant_id=?"
+  ).get(doc.vendor_id, req.tenant.id) || null;
   res.json(doc);
 });
 
@@ -230,6 +233,9 @@ router.get("/sales/:id", requireFeature("sales"), (req, res) => {
   doc.lines = db.prepare(
     `SELECT l.*, i.name AS item_name, i.sku, i.hsn FROM sale_lines l JOIN items i ON i.id=l.item_id WHERE l.sale_id=?`
   ).all(doc.id);
+  doc.party = db.prepare(
+    "SELECT name, email, phone, tax_no, address, city, state, pincode FROM customers WHERE id=? AND tenant_id=?"
+  ).get(doc.customer_id, req.tenant.id) || null;
   res.json(doc);
 });
 
