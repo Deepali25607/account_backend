@@ -26,14 +26,45 @@ const dateFilter = (req, col) => {
 
 // Optional list filters shared by /sales and /purchases: date range plus
 // ?status, ?doc_type, and ?q (substring match on doc number or party name).
-const listFilters = (req, alias, partyCol) => {
+const listFilters = (req, alias, partyCol, payCol) => {
   const dates = dateFilter(req, `${alias}.doc_date`);
   let sql = dates.sql;
   const args = [...dates.args];
   if (req.query.status) { sql += ` AND ${alias}.status = ?`; args.push(String(req.query.status)); }
   if (req.query.doc_type) { sql += ` AND ${alias}.doc_type = ?`; args.push(String(req.query.doc_type)); }
   if (req.query.q) { sql += ` AND (${alias}.doc_no LIKE ? OR ${partyCol} LIKE ?)`; const like = `%${String(req.query.q)}%`; args.push(like, like); }
+  // ?pay=paid|unpaid — settlement state of confirmed invoices/bills (not returns).
+  // payCol is the amount settled at billing time (sales.received / purchases.paid).
+  if (payCol && (req.query.pay === "paid" || req.query.pay === "unpaid")) {
+    sql += ` AND ${alias}.status = 'confirmed' AND ${alias}.doc_type <> 'return' AND ${alias}.${payCol} ${req.query.pay === "paid" ? ">=" : "<"} ${alias}.grand_total - 0.005`;
+  }
   return { sql, args };
+};
+
+// Headline cards for a list page (Total / Paid / Unpaid / Cancelled), scoped to
+// the date range + search only, so they stay stable while the table is filtered.
+// Totals cover confirmed invoices/bills; returns (credit/debit notes) are excluded.
+const listSummary = (req, table, alias, partyJoin, partyCol, payCol) => {
+  const dates = dateFilter(req, `${alias}.doc_date`);
+  let sql = dates.sql;
+  const args = [req.tenant.id, ...dates.args];
+  if (req.query.q) { sql += ` AND (${alias}.doc_no LIKE ? OR ${partyCol} LIKE ?)`; const like = `%${String(req.query.q)}%`; args.push(like, like); }
+  const r = db.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN ${alias}.status='confirmed' AND ${alias}.doc_type<>'return' THEN ${alias}.grand_total END),0) AS total,
+       COALESCE(SUM(CASE WHEN ${alias}.status='confirmed' AND ${alias}.doc_type<>'return' THEN MIN(${alias}.${payCol}, ${alias}.grand_total) END),0) AS paid,
+       COUNT(CASE WHEN ${alias}.status='confirmed' AND ${alias}.doc_type<>'return' THEN 1 END) AS total_count,
+       COUNT(CASE WHEN ${alias}.status='confirmed' AND ${alias}.doc_type<>'return' AND ${alias}.${payCol} < ${alias}.grand_total - 0.005 THEN 1 END) AS unpaid_count,
+       COALESCE(SUM(CASE WHEN ${alias}.status='cancelled' THEN ${alias}.grand_total END),0) AS cancelled,
+       COUNT(CASE WHEN ${alias}.status='cancelled' THEN 1 END) AS cancelled_count
+     FROM ${table} ${alias} ${partyJoin} WHERE ${alias}.tenant_id = ?${sql}`
+  ).get(...args);
+  const total = round(r.total), paid = round(r.paid);
+  return {
+    total, paid, unpaid: round(total - paid), cancelled: round(r.cancelled),
+    total_count: r.total_count, paid_count: r.total_count - r.unpaid_count,
+    unpaid_count: r.unpaid_count, cancelled_count: r.cancelled_count,
+  };
 };
 
 // ?sort / ?dir list ordering. `cols` whitelists the sortable columns — unknown
@@ -47,7 +78,7 @@ const listOrder = (req, cols, alias) => {
 /* ─────────────────────────── PURCHASES (PU-01..06) ─────────────────────────── */
 
 router.get("/purchases", requireFeature("purchases"), (req, res) => {
-  const f = listFilters(req, "p", "v.name");
+  const f = listFilters(req, "p", "v.name", "paid");
   const base = `FROM purchases p JOIN vendors v ON v.id = p.vendor_id WHERE p.tenant_id = ?${f.sql}`;
   const args = [req.tenant.id, ...f.args];
   const order = listOrder(req, { doc_no: "p.doc_no", date: "p.doc_date", party: "v.name", type: "p.doc_type", status: "p.status", tax: "p.tax_total", total: "p.grand_total" }, "p");
@@ -58,6 +89,10 @@ router.get("/purchases", requireFeature("purchases"), (req, res) => {
     return res.json({ rows, total, page, pageSize });
   }
   res.json(db.prepare(`SELECT p.*, v.name AS vendor_name ${base}${order}`).all(...args));
+});
+
+router.get("/purchases/summary", requireFeature("purchases"), (req, res) => {
+  res.json(listSummary(req, "purchases", "p", "JOIN vendors v ON v.id = p.vendor_id", "v.name", "paid"));
 });
 
 router.get("/purchases/:id", requireFeature("purchases"), (req, res) => {
@@ -214,7 +249,7 @@ router.put("/purchases/:id", requireFeature("purchases"), requirePermission("pur
 /* ─────────────────────────── SALES (SA-01..06) ─────────────────────────── */
 
 router.get("/sales", requireFeature("sales"), (req, res) => {
-  const f = listFilters(req, "s", "c.name");
+  const f = listFilters(req, "s", "c.name", "received");
   const base = `FROM sales s JOIN customers c ON c.id = s.customer_id WHERE s.tenant_id = ?${f.sql}`;
   const args = [req.tenant.id, ...f.args];
   const order = listOrder(req, { doc_no: "s.doc_no", date: "s.doc_date", party: "c.name", type: "s.doc_type", status: "s.status", tax: "s.tax_total", total: "s.grand_total" }, "s");
@@ -225,6 +260,10 @@ router.get("/sales", requireFeature("sales"), (req, res) => {
     return res.json({ rows, total, page, pageSize });
   }
   res.json(db.prepare(`SELECT s.*, c.name AS customer_name ${base}${order}`).all(...args));
+});
+
+router.get("/sales/summary", requireFeature("sales"), (req, res) => {
+  res.json(listSummary(req, "sales", "s", "JOIN customers c ON c.id = s.customer_id", "c.name", "received"));
 });
 
 router.get("/sales/:id", requireFeature("sales"), (req, res) => {

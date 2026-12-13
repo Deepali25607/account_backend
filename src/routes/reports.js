@@ -15,7 +15,8 @@ const range = (req) => ({
 /** RP-01 Purchase Register (filter by date + vendor). */
 router.get("/purchase-register", (req, res) => {
   const { from, to } = range(req);
-  let sql = `SELECT p.doc_no, p.doc_type, p.doc_date, v.name AS vendor, p.subtotal, p.tax_total, p.grand_total, p.paid
+  let sql = `SELECT p.doc_no, p.doc_type, p.doc_date, v.name AS vendor, p.status, p.subtotal, p.tax_total, p.grand_total, p.paid,
+                    CASE WHEN p.status='confirmed' AND p.doc_type='purchase' THEN ROUND(MAX(p.grand_total - p.paid, 0), 2) ELSE 0 END AS balance
              FROM purchases p JOIN vendors v ON v.id=p.vendor_id
              WHERE p.tenant_id=? AND p.doc_date BETWEEN ? AND ?`;
   const params = [req.tenant.id, from, to];
@@ -27,7 +28,8 @@ router.get("/purchase-register", (req, res) => {
 /** RP-02 Sales Register (filter by date + customer). */
 router.get("/sales-register", (req, res) => {
   const { from, to } = range(req);
-  let sql = `SELECT s.doc_no, s.doc_type, s.doc_date, c.name AS customer, s.subtotal, s.tax_total, s.grand_total, s.received
+  let sql = `SELECT s.doc_no, s.doc_type, s.doc_date, c.name AS customer, s.status, s.subtotal, s.tax_total, s.grand_total, s.received,
+                    CASE WHEN s.status='confirmed' AND s.doc_type='sale' THEN ROUND(MAX(s.grand_total - s.received, 0), 2) ELSE 0 END AS balance
              FROM sales s JOIN customers c ON c.id=s.customer_id
              WHERE s.tenant_id=? AND s.doc_date BETWEEN ? AND ?`;
   const params = [req.tenant.id, from, to];
@@ -79,12 +81,12 @@ router.get("/outstanding", (req, res) => {
   const receivables = db.prepare(
     `SELECT c.name, SUM(s.grand_total - s.received) AS outstanding
      FROM sales s JOIN customers c ON c.id=s.customer_id
-     WHERE s.tenant_id=? AND s.doc_type='sale' GROUP BY c.id HAVING outstanding > 0 ORDER BY outstanding DESC`
+     WHERE s.tenant_id=? AND s.doc_type='sale' AND s.status='confirmed' GROUP BY c.id HAVING outstanding > 0 ORDER BY outstanding DESC`
   ).all(req.tenant.id);
   const payables = db.prepare(
     `SELECT v.name, SUM(p.grand_total - p.paid) AS outstanding
      FROM purchases p JOIN vendors v ON v.id=p.vendor_id
-     WHERE p.tenant_id=? AND p.doc_type='purchase' GROUP BY v.id HAVING outstanding > 0 ORDER BY outstanding DESC`
+     WHERE p.tenant_id=? AND p.doc_type='purchase' AND p.status='confirmed' GROUP BY v.id HAVING outstanding > 0 ORDER BY outstanding DESC`
   ).all(req.tenant.id);
   res.json({ receivables, payables });
 });
@@ -127,7 +129,7 @@ router.get("/supplier-outstanding", (req, res) => {
               ROUND(SUM(p.grand_total - p.paid), 2)     AS outstanding,
               MIN(CASE WHEN p.grand_total > p.paid THEN p.doc_date END) AS oldest_unpaid
        FROM purchases p JOIN vendors v ON v.id = p.vendor_id
-       WHERE p.tenant_id=? AND p.doc_type='purchase'
+       WHERE p.tenant_id=? AND p.doc_type='purchase' AND p.status='confirmed'
        GROUP BY p.vendor_id HAVING outstanding > 0
        ORDER BY outstanding DESC`
     ).all(req.tenant.id)
@@ -212,15 +214,182 @@ router.get("/category-profit", (req, res) => {
 });
 
 /** Dashboard rollup (powers the home screen KPIs + chart). */
+/* ─────────────────────────── PARTY REPORTS ───────────────────────────
+ * One place to see every party's trading: sales, purchases, both kinds of
+ * returns, money in/out, gross profit and balance.
+ *
+ * Balances are ledger balances (they tie to Accounts Receivable / Payable):
+ *   customer balance = sales − credit notes + refunds paid out − receipts
+ *   supplier balance = purchases − debit notes + refunds received − payments
+ * Receipts/payments come from the payments table, which holds both the money
+ * taken at billing time and later Payment In / Out entries. Credit notes and
+ * unallocated advances are therefore netted, unlike the open-invoice figure on
+ * the Payments screen. Confirmed documents only (drafts/cancelled excluded).
+ * Activity columns cover ?from..?to; balances are as of ?to.
+ */
+const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const normName = (n) => String(n || "").trim().toLowerCase();
+
+function partyRows(tenantId, from, to) {
+  const docAgg = (table, partyCol, mainType) => db.prepare(
+    `SELECT d.${partyCol} AS pid,
+            SUM(CASE WHEN d.doc_date BETWEEN ? AND ? AND d.doc_type='${mainType}' THEN d.grand_total ELSE 0 END) AS main,
+            SUM(CASE WHEN d.doc_date BETWEEN ? AND ? AND d.doc_type='return' THEN d.grand_total ELSE 0 END) AS ret,
+            COUNT(CASE WHEN d.doc_date BETWEEN ? AND ? AND d.doc_type='${mainType}' THEN 1 END) AS docs,
+            SUM(CASE WHEN d.doc_date <= ? THEN (CASE WHEN d.doc_type='${mainType}' THEN d.grand_total ELSE d.${table === "sales" ? "received" : "paid"} - d.grand_total END) ELSE 0 END) AS bal_docs,
+            MAX(CASE WHEN d.doc_date <= ? THEN d.doc_date END) AS last_doc
+            ${table === "sales" ? `,
+            SUM(CASE WHEN d.doc_date BETWEEN ? AND ? THEN (CASE WHEN d.doc_type='sale' THEN d.subtotal ELSE -d.subtotal END) ELSE 0 END) AS sales_value,
+            SUM(CASE WHEN d.doc_date BETWEEN ? AND ? THEN d.cogs ELSE 0 END) AS cogs` : ""}
+       FROM ${table} d WHERE d.tenant_id=? AND d.status='confirmed' GROUP BY d.${partyCol}`
+  ).all(...[from, to, from, to, from, to, to, to], ...(table === "sales" ? [from, to, from, to] : []), tenantId);
+  const payAgg = (kind) => db.prepare(
+    `SELECT party_id AS pid,
+            SUM(CASE WHEN pay_date BETWEEN ? AND ? THEN amount ELSE 0 END) AS period,
+            SUM(CASE WHEN pay_date <= ? THEN amount ELSE 0 END) AS asof,
+            MAX(CASE WHEN pay_date <= ? THEN pay_date END) AS last_pay
+       FROM payments WHERE tenant_id=? AND kind=? GROUP BY party_id`
+  ).all(from, to, to, to, tenantId, kind);
+  const byId = (rows) => new Map(rows.map((r) => [r.pid, r]));
+  const sales = byId(docAgg("sales", "customer_id", "sale")), receipts = byId(payAgg("receipt"));
+  const purch = byId(docAgg("purchases", "vendor_id", "purchase")), payments = byId(payAgg("payment"));
+
+  const blank = () => ({ sales: 0, sales_returns: 0, received: 0, purchases: 0, purchase_returns: 0, paid: 0,
+    sales_value: 0, cogs: 0, receivable: 0, payable: 0, invoices: 0, bills: 0, last: null });
+  const later = (a, b) => (!a ? b : !b ? a : a > b ? a : b);
+  const out = [];
+  const custByName = new Map();
+  for (const c of db.prepare("SELECT id, name, phone FROM customers WHERE tenant_id=? ORDER BY name").all(tenantId)) {
+    const sa = sales.get(c.id) || {}, rc = receipts.get(c.id) || {};
+    const row = { ...blank(), name: c.name, phone: c.phone, cid: c.id, vid: null,
+      sales: sa.main || 0, sales_returns: sa.ret || 0, invoices: sa.docs || 0, received: rc.period || 0,
+      sales_value: sa.sales_value || 0, cogs: sa.cogs || 0,
+      receivable: (sa.bal_docs || 0) - (rc.asof || 0), last: later(sa.last_doc, rc.last_pay) };
+    out.push(row);
+    const k = normName(c.name);
+    custByName.set(k, custByName.has(k) ? null : row); // null = ambiguous name, never merge
+  }
+  const vendors = db.prepare("SELECT id, name, phone FROM vendors WHERE tenant_id=? ORDER BY name").all(tenantId);
+  const vendorNames = new Map();
+  for (const v of vendors) vendorNames.set(normName(v.name), (vendorNames.get(normName(v.name)) || 0) + 1);
+  for (const v of vendors) {
+    const pu = purch.get(v.id) || {}, pm = payments.get(v.id) || {};
+    const fig = { purchases: pu.main || 0, purchase_returns: pu.ret || 0, bills: pu.docs || 0, paid: pm.period || 0,
+      payable: (pu.bal_docs || 0) - (pm.asof || 0), last: later(pu.last_doc, pm.last_pay) };
+    // A supplier who is also a customer (same name, one record each) shares one row.
+    const twin = vendorNames.get(normName(v.name)) === 1 ? custByName.get(normName(v.name)) : null;
+    if (twin && !twin.vid) { Object.assign(twin, fig, { vid: v.id, last: later(twin.last, fig.last), phone: twin.phone || v.phone }); continue; }
+    out.push({ ...blank(), ...fig, name: v.name, phone: v.phone, cid: null, vid: v.id });
+  }
+
+  return out
+    .filter((r) => r.sales || r.sales_returns || r.received || r.purchases || r.purchase_returns || r.paid
+      || Math.abs(r.receivable) > 0.005 || Math.abs(r.payable) > 0.005)
+    .map((r) => {
+      const gp = r.sales_value - r.cogs, net = r.receivable - r.payable;
+      return {
+        _cid: r.cid, _vid: r.vid,
+        party: r.name,
+        party_type: r.cid && r.vid ? "Customer & Supplier" : r.cid ? "Customer" : "Supplier",
+        phone: r.phone || "",
+        invoices: r.invoices,
+        sales: r2(r.sales), sales_returns: r2(r.sales_returns), received: r2(r.received),
+        bills: r.bills,
+        purchases: r2(r.purchases), purchase_returns: r2(r.purchase_returns), paid: r2(r.paid),
+        gross_profit: r2(gp),
+        margin_pct: r.sales_value ? Math.round((gp * 1000) / r.sales_value) / 10 : 0,
+        receivable: r2(r.receivable), payable: r2(r.payable),
+        net_balance: r2(net),
+        balance_status: Math.abs(net) <= 0.005 ? "Settled" : net > 0 ? "To receive" : "To pay",
+        last_activity: r.last || "",
+      };
+    })
+    .sort((a, b) => Math.abs(b.net_balance) - Math.abs(a.net_balance) || (b.sales + b.purchases) - (a.sales + a.purchases));
+}
+
+/** RP-12 Party Wise Summary — one row per party: trading, payments, profit, balance. */
+router.get("/party-summary", (req, res) => {
+  const { from, to } = range(req);
+  res.json(partyRows(req.tenant.id, from, to));
+});
+
+/**
+ * RP-13 Party Statement — running ledger for one party over ?from..?to with
+ * opening and closing balances. Pass ?customer_id and/or ?vendor_id (both for a
+ * party that is customer and supplier). Positive balance = party owes you.
+ */
+router.get("/party-statement", (req, res) => {
+  const { from, to } = range(req);
+  const t = req.tenant.id;
+  const cid = Number(req.query.customer_id) || null, vid = Number(req.query.vendor_id) || null;
+  const cust = cid && db.prepare("SELECT id, name, phone, email, tax_no, address, city, state FROM customers WHERE id=? AND tenant_id=?").get(cid, t);
+  const vend = vid && db.prepare("SELECT id, name, phone, email, tax_no, address, city, state FROM vendors WHERE id=? AND tenant_id=?").get(vid, t);
+  if (!cust && !vend) return res.status(404).json({ error: "Party not found" });
+
+  // Every entry as { date, type, ref, debit, credit } — debit raises what the party owes you.
+  const entries = [];
+  const push = (e) => { if (e.debit > 0.005 || e.credit > 0.005) entries.push(e); };
+  if (cust) {
+    for (const d of db.prepare("SELECT id, doc_no, doc_type, doc_date, grand_total, received FROM sales WHERE tenant_id=? AND customer_id=? AND status='confirmed' AND doc_date <= ?").all(t, cid, to)) {
+      if (d.doc_type === "sale") push({ date: d.doc_date, type: "Sale", ref: d.doc_no, debit: d.grand_total, credit: 0, seq: d.id });
+      else {
+        push({ date: d.doc_date, type: "Sales Return", ref: d.doc_no, debit: 0, credit: d.grand_total, seq: d.id });
+        push({ date: d.doc_date, type: "Refund Paid", ref: d.doc_no, debit: d.received, credit: 0, seq: d.id });
+      }
+    }
+    for (const p of db.prepare("SELECT id, pay_date, amount, account, note FROM payments WHERE tenant_id=? AND kind='receipt' AND party_id=? AND pay_date <= ?").all(t, cid, to))
+      push({ date: p.pay_date, type: "Payment In", ref: p.note || p.account, debit: 0, credit: p.amount, seq: 1e9 + p.id });
+  }
+  if (vend) {
+    for (const d of db.prepare("SELECT id, doc_no, doc_type, doc_date, grand_total, paid FROM purchases WHERE tenant_id=? AND vendor_id=? AND status='confirmed' AND doc_date <= ?").all(t, vid, to)) {
+      if (d.doc_type === "purchase") push({ date: d.doc_date, type: "Purchase", ref: d.doc_no, debit: 0, credit: d.grand_total, seq: d.id });
+      else {
+        push({ date: d.doc_date, type: "Purchase Return", ref: d.doc_no, debit: d.grand_total, credit: 0, seq: d.id });
+        push({ date: d.doc_date, type: "Refund Received", ref: d.doc_no, debit: 0, credit: d.paid, seq: d.id });
+      }
+    }
+    for (const p of db.prepare("SELECT id, pay_date, amount, account, note FROM payments WHERE tenant_id=? AND kind='payment' AND party_id=? AND pay_date <= ?").all(t, vid, to))
+      push({ date: p.pay_date, type: "Payment Out", ref: p.note || p.account, debit: p.amount, credit: 0, seq: 1e9 + p.id });
+  }
+  // Same day: documents before the payments against them.
+  entries.sort((a, b) => a.date.localeCompare(b.date) || a.seq - b.seq);
+
+  let opening = 0;
+  const rows = [];
+  let bal = 0;
+  for (const e of entries) {
+    if (e.date < from) { opening += e.debit - e.credit; continue; }
+    if (!rows.length) bal = opening;
+    bal += e.debit - e.credit;
+    rows.push({ date: e.date, type: e.type, ref: e.ref, debit: r2(e.debit), credit: r2(e.credit), balance: r2(bal) });
+  }
+  const party = cust || vend;
+  res.json({
+    party: { ...party, name: party.name, customer_id: cust?.id || null, vendor_id: vend?.id || null },
+    from: req.query.from || null, to: req.query.to || null,
+    opening: r2(opening),
+    rows,
+    total_debit: r2(rows.reduce((t2, r) => t2 + r.debit, 0)),
+    total_credit: r2(rows.reduce((t2, r) => t2 + r.credit, 0)),
+    closing: r2(rows.length ? bal : opening),
+  });
+});
+
 router.get("/dashboard", (req, res) => {
   const t = req.tenant.id;
   const g = (sql, ...p) => db.prepare(sql).get(t, ...p) || {};
-  const sales30 = g(
-    `SELECT COALESCE(SUM(grand_total),0) v FROM sales WHERE tenant_id=? AND doc_type='sale' AND doc_date >= date('now','-30 day')`
-  ).v;
-  const purch30 = g(
-    `SELECT COALESCE(SUM(grand_total),0) v FROM purchases WHERE tenant_id=? AND doc_type='purchase' AND doc_date >= date('now','-30 day')`
-  ).v;
+  // Overall (all-time) trading plus the last 30 days, confirmed documents only —
+  // the same basis as the register reports the dashboard tiles open, so a tile's
+  // figure equals that report's "Total" card.
+  const trade = (table, mainType) => g(
+    `SELECT COALESCE(SUM(CASE WHEN doc_type='${mainType}' THEN grand_total END),0) total,
+            COUNT(CASE WHEN doc_type='${mainType}' THEN 1 END) docs,
+            COALESCE(SUM(CASE WHEN doc_type='return' THEN grand_total END),0) returns,
+            COALESCE(SUM(CASE WHEN doc_type='${mainType}' AND doc_date >= date('now','-30 day') THEN grand_total END),0) last30
+       FROM ${table} WHERE tenant_id=? AND status='confirmed'`
+  );
+  const st = trade("sales", "sale"), pt = trade("purchases", "purchase");
+  const sales30 = r2(st.last30), purch30 = r2(pt.last30);
   const stockValue = g(`SELECT COALESCE(SUM(stock_qty*cost_price),0) v FROM items WHERE tenant_id=?`).v;
   const lowStock = g(`SELECT COUNT(*) c FROM items WHERE tenant_id=? AND stock_qty <= reorder_lvl`).c;
   // Supplier outstanding (payables) — sum each vendor's unpaid balance, counting
@@ -228,7 +397,7 @@ router.get("/dashboard", (req, res) => {
   const payables = g(
     `SELECT COALESCE(SUM(outstanding),0) v FROM (
        SELECT SUM(p.grand_total - p.paid) AS outstanding
-       FROM purchases p WHERE p.tenant_id=? AND p.doc_type='purchase'
+       FROM purchases p WHERE p.tenant_id=? AND p.doc_type='purchase' AND p.status='confirmed'
        GROUP BY p.vendor_id HAVING outstanding > 0
      )`
   ).v;
@@ -237,7 +406,7 @@ router.get("/dashboard", (req, res) => {
   const receivables = g(
     `SELECT COALESCE(SUM(outstanding),0) v FROM (
        SELECT SUM(s.grand_total - s.received) AS outstanding
-       FROM sales s WHERE s.tenant_id=? AND s.doc_type='sale'
+       FROM sales s WHERE s.tenant_id=? AND s.doc_type='sale' AND s.status='confirmed'
        GROUP BY s.customer_id HAVING outstanding > 0
      )`
   ).v;
@@ -249,10 +418,13 @@ router.get("/dashboard", (req, res) => {
   // last 6 months sales trend
   const trend = db.prepare(
     `SELECT substr(doc_date,1,7) AS month, COALESCE(SUM(grand_total),0) AS sales
-     FROM sales WHERE tenant_id=? AND doc_type='sale' AND doc_date >= date('now','-6 month')
+     FROM sales WHERE tenant_id=? AND doc_type='sale' AND status='confirmed' AND doc_date >= date('now','-6 month')
      GROUP BY month ORDER BY month`
   ).all(t);
-  res.json({ sales30, purch30, stockValue: Math.round(stockValue * 100) / 100, payables: Math.round(payables * 100) / 100, receivables: Math.round(receivables * 100) / 100, lowStock, counts, trend });
+  res.json({
+    salesTotal: r2(st.total), salesCount: st.docs, salesReturns: r2(st.returns),
+    purchTotal: r2(pt.total), purchCount: pt.docs, purchReturns: r2(pt.returns),
+    sales30, purch30, stockValue: Math.round(stockValue * 100) / 100, payables: Math.round(payables * 100) / 100, receivables: Math.round(receivables * 100) / 100, lowStock, counts, trend });
 });
 
 /**
@@ -268,7 +440,7 @@ router.get("/assistant", (req, res) => {
   const recv = db.prepare(
     `SELECT COUNT(*) AS customers, COALESCE(SUM(outstanding),0) AS total FROM (
        SELECT SUM(s.grand_total - s.received) AS outstanding
-       FROM sales s WHERE s.tenant_id=? AND s.doc_type='sale'
+       FROM sales s WHERE s.tenant_id=? AND s.doc_type='sale' AND s.status='confirmed'
        GROUP BY s.customer_id HAVING outstanding > 0
      )`
   ).get(t);
