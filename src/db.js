@@ -451,6 +451,19 @@ ensureColumn("tenants", "city", "city TEXT");
 ensureColumn("tenants", "state", "state TEXT");
 ensureColumn("tenants", "pincode", "pincode TEXT");
 ensureColumn("tenants", "logo", "logo TEXT");           // company logo as a data-URL (shown on invoices)
+// Payment edit/delete: remember exactly which invoices/bills each standalone
+// Payment In/Out settled, so it can be undone precisely. `alloc_tracked` = 1 on
+// payments recorded since this existed; older ones (0) are unwound newest-first.
+// doc_id points at sales (kind 'receipt') or purchases (kind 'payment').
+ensureColumn("payments", "alloc_tracked", "alloc_tracked INTEGER NOT NULL DEFAULT 0");
+db.exec(`CREATE TABLE IF NOT EXISTS payment_allocations (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  payment_id INTEGER NOT NULL REFERENCES payments(id) ON DELETE CASCADE,
+  doc_id     INTEGER NOT NULL,
+  amount     REAL    NOT NULL
+)`);
+db.exec("CREATE INDEX IF NOT EXISTS idx_pay_alloc_payment ON payment_allocations(payment_id)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_payments_tenant ON payments(tenant_id, kind, pay_date)");
 // AI assistant is a PAID ADD-ON, granted per organization by the platform
 // super admin (not part of any tier). Default off for every org incl. trials.
 ensureColumn("tenants", "ai_enabled", "ai_enabled INTEGER NOT NULL DEFAULT 0");

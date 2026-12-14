@@ -38,12 +38,15 @@ const SCOPE = {
   journal_entries: "tenant_id = ?",
   journal_lines: "entry_id IN (SELECT id FROM journal_entries WHERE tenant_id = ?)",
   payments: "tenant_id = ?",
+  payment_allocations: "payment_id IN (SELECT id FROM payments WHERE tenant_id = ?)",
+  expense_categories: "tenant_id = ?",
+  expenses: "tenant_id = ?",
 };
 
 // Polymorphic reference resolvers. stock_movements/journal_entries point at a row
 // in a table named by ref_type; payments.party_id is a vendor or a customer by kind.
 const MOVE_REF = { item: "items", purchase: "purchases", sale: "sales", production_order: "production_orders", location: "locations" };
-const JOURNAL_REF = { sale: "sales", sale_cogs: "sales", purchase: "purchases" };
+const JOURNAL_REF = { sale: "sales", sale_cogs: "sales", purchase: "purchases", payment: "payments", expense: "expenses" };
 const movementRef = (row, maps) => {
   const t = MOVE_REF[row.ref_type];
   return { ref_id: t && row.ref_id != null ? (maps[t]?.[row.ref_id] ?? null) : (t ? null : row.ref_id ?? null) };
@@ -56,10 +59,24 @@ const paymentParty = (row, maps) => {
   const t = row.kind === "payment" ? "vendors" : "customers";
   return { party_id: maps[t]?.[row.party_id] ?? row.party_id };
 };
+// payment_allocations.doc_id is a sale or a purchase, by the parent payment's kind.
+const allocDoc = (row, maps) => {
+  const kind = maps.paymentKinds?.[row.payment_id];
+  const t = kind === "payment" ? "purchases" : "sales";
+  return { doc_id: maps[t]?.[row.doc_id] ?? null };
+};
+// Users aren't backed up: keep expenses.created_by only if that user belongs to
+// the company being restored into (same-company restore), else clear it.
+const expenseCreator = (row, maps) => ({
+  created_by: row.created_by != null && db.prepare("SELECT 1 FROM users WHERE id=? AND tenant_id=?").get(row.created_by, maps.tenantId)
+    ? row.created_by : null,
+});
 
 // Insertion order (parents before children). `map` names the id-map this table
 // fills for later FK remaps; `fks` maps a column to the map it resolves through;
-// `poly` is a custom resolver for polymorphic columns.
+// `poly` is a custom resolver for polymorphic columns. `optional` tables were
+// added to backups later: a backup file without that table's section leaves the
+// company's current rows untouched instead of wiping them.
 const ORDER = [
   { t: "accounts", map: "accounts" },
   { t: "items", map: "items" },
@@ -76,9 +93,14 @@ const ORDER = [
   { t: "sale_lines", fks: { sale_id: "sales", item_id: "items" } },
   { t: "production_orders", map: "production_orders", fks: { bom_id: "boms" } },
   { t: "stock_movements", fks: { item_id: "items" }, poly: movementRef },
+  // payments before journal_entries: payment ledger entries reference them.
+  { t: "payments", map: "payments", poly: paymentParty },
+  { t: "payment_allocations", fks: { payment_id: "payments" }, poly: allocDoc },
+  // expenses before journal_entries: expense ledger entries reference them.
+  { t: "expense_categories", optional: true },
+  { t: "expenses", map: "expenses", poly: expenseCreator, optional: true },
   { t: "journal_entries", map: "journal_entries", poly: journalRef },
   { t: "journal_lines", fks: { entry_id: "journal_entries", account_id: "accounts" } },
-  { t: "payments", poly: paymentParty },
 ];
 
 const colsOf = (table) => db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
@@ -135,10 +157,14 @@ function importCompany(tenantId, payload) {
   if (!payload.data || typeof payload.data !== "object")
     throw httpError(400, "Backup file is missing its data section.");
 
-  const maps = {};
+  // old payment id → kind, so allocations can tell a sale doc_id from a purchase one.
+  const maps = { tenantId, paymentKinds: Object.fromEntries((Array.isArray(payload.data.payments) ? payload.data.payments : []).map((p) => [p.id, p.kind])) };
+  // Tables this restore replaces: all of them, except an optional table the
+  // backup predates (no section in the file) — that one is kept as-is.
+  const specs = ORDER.filter((s) => !s.optional || Array.isArray(payload.data[s.t]));
   const restore = db.transaction(() => {
     // 1. Wipe current data — referencing tables first so foreign keys stay valid.
-    for (const { t } of [...ORDER].reverse()) db.prepare(`DELETE FROM ${t} WHERE ${SCOPE[t]}`).run(tenantId);
+    for (const { t } of [...specs].reverse()) db.prepare(`DELETE FROM ${t} WHERE ${SCOPE[t]}`).run(tenantId);
 
     // 2. Restore company identity/profile (never tier/active/platform flags).
     if (payload.tenant && typeof payload.tenant === "object") {
@@ -151,7 +177,7 @@ function importCompany(tenantId, payload) {
 
     // 3. Re-insert every table in dependency order, remapping ids as we go.
     const counts = {};
-    for (const spec of ORDER) counts[spec.t] = insertTable(spec, payload.data[spec.t], tenantId, maps);
+    for (const spec of specs) counts[spec.t] = insertTable(spec, payload.data[spec.t], tenantId, maps);
     return counts;
   });
 
